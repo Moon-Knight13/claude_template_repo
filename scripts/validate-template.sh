@@ -85,6 +85,7 @@ require_files core \
     docs/TEMPLATE_GUIDE.md \
     scripts/check-codeowners.sh \
     scripts/validate-template.sh \
+    scripts/audit-sync-pr.sh \
     scripts/bootstrap-precommit.sh \
     scripts/install-claude-plugins.sh \
     scripts/lib/subsystems.sh \
