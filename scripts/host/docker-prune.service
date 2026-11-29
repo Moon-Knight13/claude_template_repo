@@ -1,0 +1,10 @@
+[Unit]
+Description=Conservative Docker cleanup for dev-container hosts
+# Requires a running Docker daemon (rootless or system).
+# Runs as a user unit so no root privileges needed when Docker is rootless.
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/docker-monthly-prune.sh
+# Generous timeout — large build caches can take a while to enumerate
+TimeoutStartSec=600
