@@ -375,6 +375,49 @@ giving up anything it still wants.
 otherwise a later sync will reset the choices to the template's all-on
 defaults.
 
+## Host Maintenance
+
+### Docker Disk Cleanup
+
+Dev containers quietly accumulate Docker disk usage on the host: build cache
+from repeated rebuilds, exited `vsc-*` containers, stale tagged `vsc-*` images
+(which `docker image prune` never removes), and unbounded container logs. On a
+real dev host this was measured at ~110 GB.
+
+The template ships a conservative monthly prune in `scripts/host/`:
+
+| File | Purpose |
+|------|---------|
+| `docker-monthly-prune.sh` | Prune script — exited containers >7d, dangling images, stale `vsc-*` images >30d, build cache >7d. Never touches volumes, running containers, or images in use. |
+| `docker-prune.service` | systemd user service unit |
+| `docker-prune.timer` | systemd user timer — monthly, `Persistent=true` (catches up after missed runs) |
+| `install-docker-prune.sh` | One-time installer: copies script + units, enables timer |
+
+**Install (run on the host, not inside a container):**
+
+```bash
+bash scripts/host/install-docker-prune.sh
+```
+
+**Manual run:**
+
+```bash
+~/.local/bin/docker-monthly-prune.sh
+```
+
+**Recommended: global log rotation.** Add to `/etc/docker/daemon.json` (requires
+root and a daemon restart) to cap container log files at 30 MB per container:
+
+```json
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+```
+
 ## BMAD Workflow
 
 BMAD is the default delivery framework for planning and execution.

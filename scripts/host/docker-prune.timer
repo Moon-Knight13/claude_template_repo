@@ -1,0 +1,13 @@
+[Unit]
+Description=Monthly Docker cleanup for dev-container hosts
+
+[Timer]
+# Run on the first of every month at 04:00 local time.
+OnCalendar=monthly
+# If the machine was off on the scheduled date, run at next boot.
+Persistent=true
+# Spread across a 30-minute window to avoid thundering herd on shared hosts.
+RandomizedDelaySec=1800
+
+[Install]
+WantedBy=timers.target
