@@ -139,13 +139,44 @@ impact on a derived repository.
 | --- | --- | --- | --- |
 | A1 | `validate-template.sh` verified structure and syntax only, while README presented it as the integrity gate — a green run implied working controls | High | **Fixed** — section 9 exercises controls and is negative-tested |
 | A2 | Local inference endpoint (`:11434`) is unauthenticated and firewall-permitted; `delegate-local.sh` rung 5 validates output by word count, which is a quality check, not a security one | High | **Open** — see below |
-| A3 | `template-sync` merges `-X theirs` on a weekly cron with optional `workflows: write`. A compromised upstream reverts downstream security rules via a PR that looks routine. This has already happened by accident | High | **Documented** — mechanism unchanged |
+| A3 | `template-sync` merges `-X theirs` on a weekly cron with optional `workflows: write`. A compromised upstream reverts downstream security rules via a PR that looks routine. This has already happened by accident | High | **Mitigated** — `audit-sync-pr.sh` labels and flags security-critical changes; see below |
 | A5 | `board.sh` gates cards on Status, label and assignee — all metadata. The body, which the agent implements, can be edited after labelling | High | **Mitigated** — `frame-untrusted-input.sh` |
 | A4 | `.claude/skills/bmad-*` is gitignored, installed at container start, never reviewed, varies per machine — model-invoked instructions outside the review boundary | Medium | **Open** |
 | A6 | `init-firewall.sh:63` fetches its own allowlist over the network it is about to control, unpinned and unverified, with `curl -s` swallowing errors | Medium | **Open** — bootstrap chicken-and-egg |
 | A9 | Single-maintainer repos make required review self-review | Medium | **Won't fix** — organisational |
 | A7 | PII-Shield needed a manual per-machine install but was presented as a shipped control | Low | **Fixed** — documented as opt-in |
 | A8 | `install-caveman.sh` writes to user-level `~/.claude/settings.json`, outside the repo's review gates, with a globbed hook path | Low | **Open** |
+
+### A3 in detail
+
+The mechanism: `template-sync.yml` runs weekly, pulls the template's `main`,
+merges with `-X theirs`, and opens a PR labeled `template-sync`. Because of
+`-X theirs`, the template's version silently wins on any line both repos changed
+— no conflict markers, just a diff. The PR title is identical every week,
+creating a rubber-stamp pattern. An earlier sync deleted a derived project's own
+security rules by exactly this route.
+
+The mitigation adds a trust-boundary audit step (`scripts/audit-sync-pr.sh`)
+that runs after the sync action. When the PR touches security-relevant paths —
+`.claude/settings.json`, `.claude/hooks/`, `.devcontainer/`, `.github/workflows/`,
+`.semgrep.yml`, `.gitleaks.toml`, `CLAUDE.md`, and others matching the same set
+as `guard-harness-files.sh` — the script:
+
+1. Adds a `security-review-required` label (red, visible in PR lists)
+2. Posts a structured comment listing every security-critical file, a review
+   checklist, and guidance on spotting reverted local edits
+
+This does not block merge — it cannot, because branch protection rules are
+per-repo and outside the template's control. What it does is break the
+rubber-stamp pattern: a sync PR with a red label and a security audit comment
+looks different from a routine docs bump, which is the gap the original finding
+identified.
+
+Remaining residual risk: `TEMPLATE_SYNC_TOKEN` with `workflows: write` is
+documented as opt-in-with-consequences, but a repository that configures it
+trusts the template to propose workflow changes. Commit signing on template
+releases would let derived repos verify provenance; this is documented as a
+recommended future enhancement.
 
 ### A2 in detail
 

@@ -79,6 +79,7 @@ jobs:
           echo "No workflow-file changes in this sync — GITHUB_TOKEN is sufficient."
 
       - name: Sync from template
+        id: sync
         uses: AndreasAugustin/actions-template-sync@6e1d0089686f8940604fc15baae62367bf6ee860 # v2.6.0
         with:
           source_repo_path: Moon-Knight13/claude_template_repo
@@ -87,3 +88,17 @@ jobs:
           pr_title: "chore(template): sync updates from claude_template_repo"
           pr_labels: template-sync
           pr_commit_msg: "chore(template): sync updates from claude_template_repo"
+
+      # Trust-boundary audit (THREAT_MODEL.md A3): when the sync PR touches
+      # security-relevant paths, add a label and a structured review comment
+      # so it cannot be skimmed like a docs bump. Uses GITHUB_TOKEN (not
+      # TEMPLATE_SYNC_TOKEN) — only reads the diff and writes comments/labels.
+      - name: Audit sync PR for security-critical changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -f scripts/audit-sync-pr.sh ]]; then
+            bash scripts/audit-sync-pr.sh
+          else
+            echo "audit-sync-pr.sh not yet synced — skipping audit."
+          fi
