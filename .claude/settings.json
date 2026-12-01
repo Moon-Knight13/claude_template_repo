@@ -90,7 +90,7 @@
   "mcpServers": {
     "local-ollama": {
       "command": "npx",
-      "args": ["-y", "ollama-mcp-server"],
+      "args": ["-y", "ollama-mcp-server@1.1.0"],
       "env": {
         "OLLAMA_HOST": "http://host.docker.internal:11434",
         "OLLAMA_MODEL": "qwen2.5-coder:7b"
