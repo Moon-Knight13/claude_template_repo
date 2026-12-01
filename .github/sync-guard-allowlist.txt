@@ -1,0 +1,8 @@
+# Sync guard allowlist — deliberate downgrades that should not fail the check.
+#
+# One pattern per line. Each line is matched as a fixed substring against the
+# sync-guard report output (file path + version change). Blank lines and lines
+# starting with '#' are ignored.
+#
+# Example: to allow golang reverting from 1.27.4 to 1.27.3:
+#   golang:1.27.4 -> 1.27.3
