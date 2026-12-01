@@ -1,0 +1,290 @@
+name: sync-guard
+
+# Prevents template-sync PRs from silently reverting security fixes in derived
+# repos. When a derived repo patches ahead of the template (e.g. dependabot
+# bumps golang for a CVE), the next sync PR would revert that fix because the
+# template still carries the older version. This workflow detects version
+# downgrades in sync PRs and fails the check with an actionable report.
+#
+# Lives in the template repo and syncs to all derived repos automatically.
+# See: https://github.com/Moon-Knight13/claude_template_repo/issues/110
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check-downgrades:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Run only on template-sync PRs: label match OR title pattern.
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'template-sync')
+      || (
+        contains(github.event.pull_request.title, 'sync')
+        && contains(github.event.pull_request.title, 'template')
+      )
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Check for version downgrades
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ALLOWLIST=".github/sync-guard-allowlist.txt"
+          FINDINGS=""
+          EXIT_CODE=0
+
+          # --- helpers ---
+
+          # Compare two semver-ish strings. Returns 0 if $1 < $2 (downgrade).
+          is_downgrade() {
+            local old="$1" new="$2"
+            # Strip leading 'v' if present
+            old="${old#v}"
+            new="${new#v}"
+
+            IFS='.' read -ra OLD_PARTS <<< "$old"
+            IFS='.' read -ra NEW_PARTS <<< "$new"
+
+            local max=${#OLD_PARTS[@]}
+            [[ ${#NEW_PARTS[@]} -gt $max ]] && max=${#NEW_PARTS[@]}
+
+            for ((i = 0; i < max; i++)); do
+              local o="${OLD_PARTS[$i]:-0}"
+              local n="${NEW_PARTS[$i]:-0}"
+              # Strip non-numeric suffixes for comparison
+              o="${o%%[!0-9]*}"
+              n="${n%%[!0-9]*}"
+              o="${o:-0}"
+              n="${n:-0}"
+              if (( n < o )); then
+                return 0
+              elif (( n > o )); then
+                return 1
+              fi
+            done
+            return 1  # equal = not a downgrade
+          }
+
+          # Check if a finding is allowlisted
+          is_allowed() {
+            local finding="$1"
+            if [[ ! -f "$ALLOWLIST" ]]; then
+              return 1
+            fi
+            while IFS= read -r pattern || [[ -n "$pattern" ]]; do
+              # Skip blanks and comments
+              [[ -z "$pattern" || "$pattern" == \#* ]] && continue
+              if [[ "$finding" == *"$pattern"* ]]; then
+                return 0
+              fi
+            done < "$ALLOWLIST"
+            return 1
+          }
+
+          add_finding() {
+            local msg="$1"
+            if is_allowed "$msg"; then
+              echo "  [ALLOWED] $msg"
+            else
+              FINDINGS="${FINDINGS}${msg}\n"
+              EXIT_CODE=1
+            fi
+          }
+
+          # --- get the diff ---
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          DIFF=$(git diff "$BASE_SHA" "$HEAD_SHA" -- || true)
+
+          if [[ -z "$DIFF" ]]; then
+            echo "No diff found — nothing to check."
+            exit 0
+          fi
+
+          # --- 1. Docker FROM image version downgrades ---
+          # Matches lines like: FROM golang:1.27.4 -> golang:1.27.3
+          echo "::group::Checking Docker base image versions"
+
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            FILE_DIFF=$(git diff "$BASE_SHA" "$HEAD_SHA" -- "$file")
+
+            # Extract removed and added FROM lines
+            mapfile -t removed_froms < <(echo "$FILE_DIFF" | grep -E '^\-FROM ' | sed 's/^-//' || true)
+            mapfile -t added_froms < <(echo "$FILE_DIFF" | grep -E '^\+FROM ' | sed 's/^+//' || true)
+
+            for removed in "${removed_froms[@]}"; do
+              [[ -z "$removed" ]] && continue
+              # Parse image:tag from FROM line (handle "FROM image:tag AS name")
+              removed_image=$(echo "$removed" | awk '{print $2}' | cut -d'@' -f1)
+              removed_name="${removed_image%%:*}"
+              removed_tag="${removed_image#*:}"
+              [[ "$removed_tag" == "$removed_image" ]] && continue  # no tag
+
+              for added in "${added_froms[@]}"; do
+                [[ -z "$added" ]] && continue
+                added_image=$(echo "$added" | awk '{print $2}' | cut -d'@' -f1)
+                added_name="${added_image%%:*}"
+                added_tag="${added_image#*:}"
+                [[ "$added_tag" == "$added_image" ]] && continue
+
+                if [[ "$removed_name" == "$added_name" ]]; then
+                  if is_downgrade "$removed_tag" "$added_tag"; then
+                    add_finding "$file: ${removed_name}:${removed_tag} -> ${added_tag} (image version downgrade)"
+                  fi
+                fi
+              done
+            done
+          done < <(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- '**/Dockerfile' '*.Dockerfile' 'Dockerfile' '.devcontainer/Dockerfile')
+          echo "::endgroup::"
+
+          # --- 2. SHA256 digest pin removal ---
+          echo "::group::Checking for removed SHA256 digest pins"
+
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            FILE_DIFF=$(git diff "$BASE_SHA" "$HEAD_SHA" -- "$file")
+
+            # Lines that HAD a sha256 pin but were removed
+            removed_pins=$(echo "$FILE_DIFF" | grep -E '^\-.*@sha256:' || true)
+            if [[ -n "$removed_pins" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                # Check if corresponding added line still has sha256
+                # Extract the context (image name or key) from the removed line
+                context=$(echo "$line" | sed 's/^-//' | grep -oP '\S+@sha256:' | head -1 | cut -d'@' -f1 || echo "unknown")
+                # Check if any added line in this diff still pins the same image
+                has_pin=$(echo "$FILE_DIFF" | grep -E "^\+.*${context}.*@sha256:" || true)
+                if [[ -z "$has_pin" ]]; then
+                  add_finding "$file: SHA256 digest pin removed for ${context}"
+                fi
+              done <<< "$removed_pins"
+            fi
+          done < <(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- '**/Dockerfile' '*.Dockerfile' 'Dockerfile' '.devcontainer/Dockerfile')
+          echo "::endgroup::"
+
+          # --- 3. ARG version downgrades in Dockerfiles ---
+          echo "::group::Checking ARG version pins in Dockerfiles"
+
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            FILE_DIFF=$(git diff "$BASE_SHA" "$HEAD_SHA" -- "$file")
+
+            # Match ARG lines with version-like values
+            mapfile -t removed_args < <(echo "$FILE_DIFF" | grep -E '^\-ARG \w+(_VERSION|_VER)=' || true)
+            mapfile -t added_args < <(echo "$FILE_DIFF" | grep -E '^\+ARG \w+(_VERSION|_VER)=' || true)
+
+            for removed in "${removed_args[@]}"; do
+              [[ -z "$removed" ]] && continue
+              removed_name=$(echo "$removed" | sed 's/^-//' | cut -d'=' -f1 | awk '{print $2}')
+              removed_val=$(echo "$removed" | cut -d'=' -f2)
+
+              for added in "${added_args[@]}"; do
+                [[ -z "$added" ]] && continue
+                added_name=$(echo "$added" | sed 's/^+//' | cut -d'=' -f1 | awk '{print $2}')
+                added_val=$(echo "$added" | cut -d'=' -f2)
+
+                if [[ "$removed_name" == "$added_name" ]]; then
+                  if is_downgrade "$removed_val" "$added_val"; then
+                    add_finding "$file: ${removed_name}=${removed_val} -> ${added_val} (ARG version downgrade)"
+                  fi
+                fi
+              done
+            done
+          done < <(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- '**/Dockerfile' '*.Dockerfile' 'Dockerfile' '.devcontainer/Dockerfile')
+          echo "::endgroup::"
+
+          # --- 4. Semver pin removal in any file ---
+          echo "::group::Checking for semver pin removal"
+
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            # Skip binary files
+            if file --mime "$file" 2>/dev/null | grep -q 'binary'; then
+              continue
+            fi
+            FILE_DIFF=$(git diff "$BASE_SHA" "$HEAD_SHA" -- "$file")
+
+            # Lines removing a semver pin like @1.2.3 or @v1.2.3
+            removed_semver=$(echo "$FILE_DIFF" | grep -E '^\-.*@v?[0-9]+\.[0-9]+\.[0-9]+' || true)
+            if [[ -n "$removed_semver" ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && continue
+                pin=$(echo "$line" | grep -oP '@v?[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+                [[ -z "$pin" ]] && continue
+                # Check if added lines still have this pin or a higher version
+                has_replacement=$(echo "$FILE_DIFF" | grep -E '^\+.*@v?[0-9]+\.[0-9]+\.[0-9]+' || true)
+                if [[ -z "$has_replacement" ]]; then
+                  add_finding "$file: version pin ${pin} removed with no replacement"
+                fi
+              done <<< "$removed_semver"
+            fi
+          done < <(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          echo "::endgroup::"
+
+          # --- 5. devcontainer.json tool version changes ---
+          echo "::group::Checking devcontainer.json version pins"
+
+          DC_FILE=".devcontainer/devcontainer.json"
+          if git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- "$DC_FILE" | grep -q .; then
+            DC_DIFF=$(git diff "$BASE_SHA" "$HEAD_SHA" -- "$DC_FILE")
+
+            # Look for version-like strings being downgraded in JSON values
+            mapfile -t removed_versions < <(echo "$DC_DIFF" | grep -E '^\-.*"[^"]*[0-9]+\.[0-9]+' || true)
+            mapfile -t added_versions < <(echo "$DC_DIFF" | grep -E '^\+.*"[^"]*[0-9]+\.[0-9]+' || true)
+
+            for removed in "${removed_versions[@]}"; do
+              [[ -z "$removed" ]] && continue
+              r_key=$(echo "$removed" | grep -oP '"[^"]+"\s*:' | head -1 | tr -d '":' | xargs || true)
+              r_ver=$(echo "$removed" | grep -oP '[0-9]+\.[0-9]+(\.[0-9]+)?' | tail -1 || true)
+              [[ -z "$r_key" || -z "$r_ver" ]] && continue
+
+              for added in "${added_versions[@]}"; do
+                [[ -z "$added" ]] && continue
+                a_key=$(echo "$added" | grep -oP '"[^"]+"\s*:' | head -1 | tr -d '":' | xargs || true)
+                a_ver=$(echo "$added" | grep -oP '[0-9]+\.[0-9]+(\.[0-9]+)?' | tail -1 || true)
+                [[ -z "$a_key" || -z "$a_ver" ]] && continue
+
+                if [[ "$r_key" == "$a_key" ]]; then
+                  if is_downgrade "$r_ver" "$a_ver"; then
+                    add_finding "$DC_FILE: ${r_key} ${r_ver} -> ${a_ver} (version downgrade)"
+                  fi
+                fi
+              done
+            done
+          fi
+          echo "::endgroup::"
+
+          # --- report ---
+
+          if [[ $EXIT_CODE -ne 0 ]]; then
+            echo ""
+            echo "::error::Sync guard detected version downgrades that may revert security fixes."
+            echo ""
+            echo "========================================="
+            echo " SYNC GUARD: VERSION DOWNGRADES DETECTED"
+            echo "========================================="
+            echo ""
+            echo -e "$FINDINGS"
+            echo ""
+            echo "These changes would revert version bumps (possibly security fixes)"
+            echo "that this repo applied ahead of the template."
+            echo ""
+            echo "To resolve:"
+            echo "  1. Update the template repo to match or exceed these versions, OR"
+            echo "  2. Add the finding to .github/sync-guard-allowlist.txt to skip it"
+            echo ""
+            exit 1
+          fi
+
+          echo "Sync guard: no version downgrades detected."
