@@ -53,7 +53,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if grep -q "@your-org/your-team" .github/CODEOWNERS; then
+          if grep -v '^\s*#' .github/CODEOWNERS | grep -q "@your-org/your-team"; then
             echo "FAIL: .github/CODEOWNERS still contains placeholder '@your-org/your-team'."
             echo "      Update CODEOWNERS with real GitHub users or teams before enabling branch protection."
             exit 1
