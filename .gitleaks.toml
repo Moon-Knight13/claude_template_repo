@@ -39,6 +39,9 @@ tags = ["pii", "email"]
     '''(your[-_]?email|noreply@|no-reply@|postmaster@|webmaster@)''',
     # Version strings that happen to match (e.g. "1.2.3@github")
     '''\d+\.\d+\.\d+@''',
+    # SSH algorithm identifiers (e.g. aes256-gcm@openssh.com, curve25519-sha256@libssh.org)
+    '''@openssh\.com\b''',
+    '''@libssh\.org\b''',
   ]
   paths = [
     '''(^|\/)README\.md$''',
